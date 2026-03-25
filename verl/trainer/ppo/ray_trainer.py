@@ -17,8 +17,9 @@
 PPO Trainer with Ray-based single controller.
 This trainer supports model-agonistic model initialization with huggingface
 """
-
+import logging
 import json
+import hashlib
 import os
 import uuid
 from collections import defaultdict
@@ -1100,6 +1101,19 @@ class RayPPOTrainer:
         )
 
         self.global_steps = 0
+        # fengkai: 记录每次生成后的长度统计日志，输出到 zfklen.log。
+        # 说明：这个日志会同时记录“当前步观测值”和“同一 prompt 的历史最大值”，
+        # 便于后续做 batch 内重排与效果核对。
+        self.length_logger = logging.getLogger("length_logger")
+        self.length_logger.setLevel(logging.INFO)
+        self.length_logger.propagate = False
+        if not self.length_logger.handlers:
+            os.makedirs("/root/workspace/verl/logs", exist_ok=True)
+            fh = logging.FileHandler("/root/workspace/verl/logs/zfklen.log", mode="a")
+            formatter = logging.Formatter("%(asctime)s - %(message)s")
+            fh.setFormatter(formatter)
+            self.length_logger.addHandler(fh)
+
 
         # load checkpoint before doing anything
         self._load_checkpoint()
@@ -1123,6 +1137,7 @@ class RayPPOTrainer:
         self.max_steps_duration = 0
 
         for epoch in range(self.config.trainer.total_epochs):
+            epoch_prompt_max_resp_len_dict = {}
             for batch_dict in self.train_dataloader:
                 metrics = {}
                 timing_raw = {}
@@ -1136,6 +1151,31 @@ class RayPPOTrainer:
                     self._start_profiling(do_profile)
 
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
+
+                # fengkai: 在单个 batch 内按历史响应长度做降序重排（长的先执行）。
+                # 设计目的：仅改变当前 batch 的执行顺序，不改全局采样分布，
+                # 在不放大 RL 训练偏差的前提下提升推理阶段吞吐。
+                # fengkai: 从 epoch>=2 开始启用重排；epoch1 主要用于收集长度统计。
+                if epoch >= 2:
+                    sample_idx = batch.non_tensor_batch.get("sample_idx")
+                    if sample_idx is not None:
+                        # fengkai: 使用 sample_idx 查询历史最大响应长度；未命中时回退为 0。
+                        response_lengths = np.array([
+                            epoch_prompt_max_resp_len_dict.get(str(idx), 0) 
+                            for idx in sample_idx
+                        ])
+                        # fengkai: 计算降序索引，确保“响应越长越先执行”。
+                        sort_indices = np.argsort(-response_lengths)
+                        # fengkai: 按排序索引重排整个 DataProto（tensor 与 non-tensor 同步重排）。
+                        batch.reorder(torch.tensor(sort_indices, dtype=torch.long))
+                        self.length_logger.info(
+                            "fengkai: batch_reordered epoch=%s step=%s original_order=%s sorted_order=%s sorted_lengths=%s",
+                            epoch,
+                            self.global_steps,
+                            str(sample_idx),
+                            str(sample_idx[sort_indices]),
+                            str(response_lengths[sort_indices]),
+                        )
 
                 # pop those keys for generation
                 batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
@@ -1157,6 +1197,10 @@ class RayPPOTrainer:
                     batch_keys=batch_keys_to_pop,
                     non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
                 )
+
+                # fengkai: 把 sample_idx 复制到生成批次，保证 rollout 后仍可回溯到原始样本。
+                if "sample_idx" in batch.non_tensor_batch:
+                    gen_batch.non_tensor_batch["sample_idx"] = batch.non_tensor_batch["sample_idx"]
 
                 # pass global_steps to trace
                 gen_batch.meta_info["global_steps"] = self.global_steps
@@ -1201,6 +1245,41 @@ class RayPPOTrainer:
 
                     if "response_mask" not in batch.batch.keys():
                         batch.batch["response_mask"] = compute_response_mask(batch)
+                    
+                    # fengkai: 基于 response_mask 计算每条样本的真实响应长度（token 数）。
+                    response_lengths = batch.batch["response_mask"].sum(dim=-1).detach().cpu().numpy().astype(np.int32)
+                    
+                    # fengkai: 使用 sample_idx 作为 prompt 的稳定唯一标识。
+                    sample_idx = batch.non_tensor_batch.get("sample_idx")
+                    
+                    # fengkai: 在当前 batch 内聚合同一 sample_idx 的最大响应长度。
+                    # 说明：rollout.n>1 时同一 prompt 会重复出现，这里只保留最大值。
+                    batch_prompt_max_resp_len = {}
+                    for idx in range(len(response_lengths)):
+                        curr_length = int(response_lengths[idx])
+                        prompt_id = str(sample_idx[idx]) if sample_idx is not None else "na"
+                        if prompt_id not in batch_prompt_max_resp_len or curr_length > batch_prompt_max_resp_len[prompt_id]:
+                            batch_prompt_max_resp_len[prompt_id] = curr_length
+                    
+                    # fengkai: 每个 prompt 在本 batch 只记一条日志，并更新 epoch 内长度追踪表。
+                    for prompt_id, curr_length in batch_prompt_max_resp_len.items():
+                        prev_max_length = epoch_prompt_max_resp_len_dict.get(prompt_id, 0)
+                        if curr_length > prev_max_length:
+                            epoch_prompt_max_resp_len_dict[prompt_id] = curr_length
+                        curr_max_length = epoch_prompt_max_resp_len_dict.get(prompt_id, curr_length)
+
+                        self.length_logger.info(
+                            "event=generate epoch=%s step=%s sample_idx=%s max_response_length=%s",
+                            epoch,
+                            self.global_steps,
+                            prompt_id,
+                            curr_max_length,
+                        )
+                            
+                            
+                            
+                            
+                            
                     # Balance the number of valid tokens across DP ranks.
                     # NOTE: This usually changes the order of data in the `batch`,
                     # which won't affect the advantage calculation (since it's based on uid),

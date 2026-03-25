@@ -41,6 +41,7 @@ def main(config):
 
 
 # Define a function to run the PPO-like training process
+# fengkai: 主 PPO 训练入口，负责 Ray 初始化与训练流程启动。
 def run_ppo(config) -> None:
     """Initialize Ray cluster and run distributed PPO training process.
 
@@ -253,7 +254,7 @@ def create_rl_dataset(data_paths, data_config, tokenizer, processor, is_train=Tr
     Returns:
         dataset (Dataset): The dataset.
     """
-    from torch.utils.data import Dataset
+    from torch.utils.data import Dataset, Subset
 
     from verl.utils.dataset.rl_dataset import RLHFDataset
 
@@ -287,6 +288,33 @@ def create_rl_dataset(data_paths, data_config, tokenizer, processor, is_train=Tr
         processor=processor,
         config=data_config,
     )
+
+    #fengkai：仅对训练集启用“调试子集”能力，用于快速功能验证。
+    #fengkai：例如设置 data.debug_train_subset_size=128，可配合 batch_size=32 形成每轮 4 step。
+    debug_train_subset_size = data_config.get("debug_train_subset_size", None)
+    if is_train and debug_train_subset_size is not None:
+        debug_train_subset_size = int(debug_train_subset_size)
+        if debug_train_subset_size <= 0:
+            raise ValueError(
+                f"data.debug_train_subset_size must be > 0, got {debug_train_subset_size}"
+            )
+
+        original_size = len(dataset)
+        subset_size = min(debug_train_subset_size, original_size)
+        if subset_size < original_size:
+            if hasattr(dataset, "dataframe") and hasattr(dataset.dataframe, "select"):
+                #fengkai：优先保留原数据集类型（仅裁剪 dataframe），避免影响 on_batch_end 等数据集钩子。
+                dataset.dataframe = dataset.dataframe.select(range(subset_size))
+            else:
+                #fengkai：若是自定义数据集且不支持 dataframe.select，则回退为 Subset 包装。
+                dataset = Subset(dataset, range(subset_size))
+            print(
+                f"#fengkai：Applied train subset size={subset_size} (original={original_size})"
+            )
+        else:
+            print(
+                f"#fengkai：debug_train_subset_size={debug_train_subset_size} >= train_size={original_size}, using full train dataset"
+            )
 
     return dataset
 
